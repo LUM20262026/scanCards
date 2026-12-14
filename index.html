@@ -53,6 +53,8 @@
   .alert{border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.1);border-radius:14px;padding:12px 14px;font-size:13.5px;line-height:1.8;color:#ffe3ac}
   .alert p{margin:0 0 6px} .alert p:last-child{margin:0}
   [hidden]{display:none!important}
+  .ind{margin:0;font-size:12.5px;color:#7dd3fc;font-variant-numeric:tabular-nums}
+  .ind.ok{color:var(--green)}
   .foot{text-align:center;color:#5f7396;font-size:11.5px;margin-top:6px}
 </style>
 </head>
@@ -82,6 +84,13 @@
     <button type="button" class="btn" id="btnStop" hidden>إيقاف</button>
     <button type="button" class="btn small" id="btnMute" title="كتم صوت البيب">صوت شغال</button>
   </div>
+  <div class="actions">
+    <button type="button" class="btn small" id="btnZoom" hidden>زوم ×٢</button>
+    <button type="button" class="btn small" id="btnTorch" hidden>فلاش</button>
+    <button type="button" class="btn small" id="btnPhoto">قراءة صورة</button>
+  </div>
+  <p class="ind" id="ind" hidden></p>
+  <input type="file" id="photoInput" accept="image/*" capture="environment" hidden>
 
   <div id="alertBox" hidden></div>
 
@@ -10566,59 +10575,132 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     if (client && client.isOnline()) vibrate(30); else { beepQueued(); vibrate(20); }
   }
 
-  var canvas = document.createElement('canvas');
-  function tick() {
+  /* ---------- scanning (multi-region, high-res, every ~120ms) ---------- */
+  var workCanvas = document.createElement('canvas');
+  var scanTimer = null;
+  var attempts = 0;
+  var lastDecodeAt = 0;
+  var track = null;
+  var zoomOn = false;
+  var detector = null;
+  try { if (window.BarcodeDetector) detector = new window.BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { detector = null; }
+
+  function grab(w, h, sx, sy, sw, sh) {
+    if (workCanvas.width !== w || workCanvas.height !== h) { workCanvas.width = w; workCanvas.height = h; }
+    var ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
+  }
+  function regionsFor(vw, vh) {
+    var out = [];
+    var fw = Math.min(960, vw);
+    out.push([0, 0, vw, vh, fw, Math.round(vh * fw / vw)]);
+    [[0.62, 960], [0.36, 720]].forEach(function (cfg) {
+      var cw = Math.round(vw * cfg[0]), ch = Math.round(vh * cfg[0]);
+      var zw = Math.min(cfg[1], cw);
+      out.push([Math.round((vw - cw) / 2), Math.round((vh - ch) / 2), cw, ch, zw, Math.round(ch * zw / cw)]);
+    });
+    return out;
+  }
+  function analyze() {
     if (!running) return;
-    if (video.readyState >= 2 && video.videoWidth) {
-      var w = 480;
-      var h = Math.round((video.videoHeight / video.videoWidth) * w);
-      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-      var ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (ctx) {
-        ctx.drawImage(video, 0, 0, w, h);
-        try {
-          var img = ctx.getImageData(0, 0, w, h);
-          if (typeof window.jsQR === 'function') {
-            var res = window.jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
-            if (res && res.data) onText(res.data);
-          }
-        } catch (e) { /* keep scanning */ }
-      }
+    var vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw) return;
+    attempts++;
+    if (attempts % 6 === 0) renderIndicator();
+    var regions = regionsFor(vw, vh);
+    for (var i = 0; i < regions.length; i++) {
+      var r = regions[i];
+      try {
+        var img = grab(r[4], r[5], r[0], r[1], r[2], r[3]);
+        if (typeof window.jsQR === 'function') {
+          var res = window.jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+          if (res && res.data) { lastDecodeAt = Date.now(); renderIndicator(); onText(res.data); return; }
+        }
+      } catch (e) { /* next region */ }
     }
-    if (last.code && lastSeen && Date.now() - lastSeen > GONE_MS) { last = { code: '', at: 0 }; lastSeen = 0; }
-    rafId = requestAnimationFrame(tick);
+    if (detector) {
+      detector.detect(video).then(function (codes) {
+        if (codes && codes.length && codes[0].rawValue) { lastDecodeAt = Date.now(); onText(codes[0].rawValue); }
+      }).catch(function () { /* ignore */ });
+    }
+  }
+  function renderIndicator() {
+    var el = $('ind');
+    if (!el) return;
+    el.hidden = false;
+    var res = video.videoWidth ? (video.videoWidth + '×' + video.videoHeight) : '—';
+    el.textContent = 'بتقرا… محاولات ' + attempts + ' · الكاميرا ' + res;
   }
 
   function showError(title, extra) {
     alertBox.hidden = false;
-    alertBox.innerHTML = '<div class="alert"><p><b>' + escapeHtml(title) + '</b></p>' +
-      (extra ? '<p>' + extra + '</p>' : '') + '</div>';
+    alertBox.innerHTML = '<div class="alert"><p><b>' + escapeHtml(title) + '</b></p>' + (extra ? '<p>' + extra + '</p>' : '') + '</div>';
+  }
+
+  function getStream() {
+    var tries = [
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+      { video: { facingMode: 'environment' }, audio: false },
+      { video: true, audio: false }
+    ];
+    return tries.reduce(function (p, c) {
+      return p.catch(function () { return navigator.mediaDevices.getUserMedia(c); });
+    }, Promise.reject(new Error('start')));
+  }
+
+  function setupControls(stream) {
+    try {
+      track = stream.getVideoTracks()[0];
+      var caps = (track && track.getCapabilities) ? track.getCapabilities() : {};
+      if (caps && caps.zoom && caps.zoom.max && caps.zoom.max > (caps.zoom.min || 1)) $('btnZoom').hidden = false;
+      if (caps && caps.torch) $('btnTorch').hidden = false;
+    } catch (e) { /* ignore */ }
+  }
+
+  function toggleZoom() {
+    if (!track) return;
+    var caps = track.getCapabilities ? track.getCapabilities() : {};
+    if (!caps || !caps.zoom) return;
+    zoomOn = !zoomOn;
+    var level = zoomOn ? Math.min(caps.zoom.max, (caps.zoom.min || 1) * 2) : (caps.zoom.min || 1);
+    track.applyConstraints({ advanced: [{ zoom: level }] }).catch(function () { /* ignore */ });
+    $('btnZoom').textContent = zoomOn ? 'زوم ×١' : 'زوم ×٢';
+  }
+  function toggleTorch() {
+    if (!track) return;
+    var on = $('btnTorch').getAttribute('data-on') === '1';
+    track.applyConstraints({ advanced: [{ torch: !on }] }).then(function () {
+      $('btnTorch').setAttribute('data-on', on ? '0' : '1');
+      $('btnTorch').textContent = on ? 'فلاش' : 'فلاش شغال';
+    }).catch(function () { /* ignore */ });
   }
 
   function startCamera() {
     alertBox.hidden = true;
     unlockAudio();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showError('المتصفح ده مش بيدعم الكاميرا.', 'افتح الصفحة من سفاري أو كروم على الموبايل.');
+      showError('المتصفح ده مش بيدعم الكاميرا.', 'افتح الصفحة من سفاري أو كروم.');
       return;
     }
     hint.textContent = 'بفتح الكاميرا…';
-    navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: false
-    }).then(function (stream) {
+    getStream().then(function (stream) {
       video.srcObject = stream;
-      return video.play().catch(function () { /* autoplay */ });
-    }).then(function () {
+      return video.play().catch(function () { /* autoplay */ }).then(function () { return stream; });
+    }).then(function (stream) {
       running = true;
+      attempts = 0;
       stage.classList.add('live');
       cover.hidden = true;
       frame.hidden = false;
       $('btnStart').hidden = true;
       $('btnStop').hidden = false;
-      hint.textContent = 'الكاميرا شغالة — قرّب الكود جوّه المربع';
-      cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(tick);
+      setupControls(stream);
+      renderIndicator();
+      hint.textContent = 'قرّب الكارنيه ١٥–٢٠ سم وخلي الكود جوّه المربع وثبّت لحظة';
+      clearInterval(scanTimer);
+      scanTimer = setInterval(analyze, 120);
     }).catch(function (err) {
       var name = (err && err.name) || 'خطأ';
       var msg;
@@ -10634,7 +10716,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
 
   function stopCamera() {
     running = false;
-    cancelAnimationFrame(rafId);
+    clearInterval(scanTimer);
     try {
       var s = video.srcObject;
       if (s && s.getTracks) s.getTracks().forEach(function (t) { t.stop(); });
@@ -10645,7 +10727,36 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     frame.hidden = true;
     $('btnStart').hidden = false;
     $('btnStop').hidden = true;
+    $('ind').hidden = true;
     hint.textContent = 'الكاميرا متوقفة';
+  }
+
+  /* صورة بدل الكاميرا */
+  function decodePhoto(file) {
+    var url = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      var maxSide = Math.max(img.width, img.height) || 1;
+      var scales = [Math.min(1, 1400 / maxSide), 0.7, 1.4];
+      for (var i = 0; i < scales.length; i++) {
+        var w = Math.max(60, Math.round(img.width * scales[i]));
+        var h = Math.max(60, Math.round(img.height * scales[i]));
+        var c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        var ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, w, h);
+        var d = ctx.getImageData(0, 0, w, h);
+        if (typeof window.jsQR === 'function') {
+          var r = window.jsQR(d.data, d.width, d.height, { inversionAttempts: 'attemptBoth' });
+          if (r && r.data) { URL.revokeObjectURL(url); onText(r.data); return; }
+        }
+      }
+      URL.revokeObjectURL(url);
+      hint.textContent = 'مش لاقي QR واضح في الصورة. صوّر أقرب وأوضح.';
+      beepUnknown();
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); hint.textContent = 'تعذّر قراءة الصورة.'; };
+    img.src = url;
   }
 
   function submitManual() {
@@ -10659,6 +10770,14 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   }
 
   $('btnMute').addEventListener('click', toggleMute);
+  $('btnZoom').addEventListener('click', toggleZoom);
+  $('btnTorch').addEventListener('click', toggleTorch);
+  $('btnPhoto').addEventListener('click', function () { $('photoInput').click(); });
+  $('photoInput').addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (f) { unlockAudio(); decodePhoto(f); }
+  });
   renderMute();
   $('btnStart').addEventListener('click', startCamera);
   $('btnStop').addEventListener('click', stopCamera);
